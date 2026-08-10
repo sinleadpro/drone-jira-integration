@@ -1,0 +1,40 @@
+# 產出 linux/amd64 + linux/arm64 的 multi-arch image（manifest list）。
+#
+# 本檔為 CYBERBIZ 自行新增，不修改 fork 自官方的 docker/Dockerfile 與
+# docker/Dockerfile.linux.arm64，避免日後 rebase 上游時衝突。
+#
+# 與官方 Dockerfile 的等價性：
+#   - 最終 stage 一樣是 alpine:3.6，一樣只有 GODEBUG、ca-certificates.crt、
+#     /bin/plugin、ENTRYPOINT 四項內容。
+#   - ca-certificates 一樣取自 alpine:3.6 的 apk 套件。
+#   - plugin 一樣以 CGO_ENABLED=0 + GOOS/GOARCH 交叉編譯（同 scripts/build.sh），
+#     差別只在改為 build 階段內編譯，不再依賴事先跑過 scripts/build.sh。
+#
+# 兩個 builder stage 都釘在 $BUILDPLATFORM（原生架構）：憑證檔與架構無關，
+# Go 則自行 cross-compile，因此整個 build 完全不需要 QEMU 模擬。
+#
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     -f docker/Dockerfile.multiarch \
+#     -t <account>.dkr.ecr.<region>.amazonaws.com/jira:<tag> \
+#     --push .
+
+FROM --platform=$BUILDPLATFORM alpine:3.6 AS certs
+RUN apk add -U --no-cache ca-certificates
+
+FROM --platform=$BUILDPLATFORM golang:1.19-alpine AS build
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/plugin
+
+FROM alpine:3.6
+ENV GODEBUG=netdns=go
+
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /out/plugin /bin/plugin
+
+ENTRYPOINT ["/bin/plugin"]
